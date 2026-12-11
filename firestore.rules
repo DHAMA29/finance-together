@@ -1,0 +1,117 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function authed() {
+      return request.auth != null;
+    }
+
+    function myEmail() {
+      return request.auth.token.email;
+    }
+
+    function wl() {
+      return get(/databases/$(database)/documents/config/whitelist).data;
+    }
+
+    // Hanya email di daftar izin yang boleh masuk.
+    function isWhitelisted() {
+      return authed() && myEmail() in wl().emails;
+    }
+
+    function isAdmin() {
+      return authed() && myEmail() in wl().admins;
+    }
+
+    function isSuperAdmin() {
+      return authed() && myEmail() == 'dhamashidqiputra2007@mail.ugm.ac.id';
+    }
+
+    // ---- Kredensial Gmail API: server-only. Tidak ada yang bisa membaca. ----
+    match /config/admin {
+      allow read: if false;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---- Konfigurasi sistem (dev mode switch): semua user login perlu membaca. ----
+    match /config/system {
+      allow read: if authed();
+      allow write: if isAdmin();
+    }
+
+    // ---- Whitelist: siapa yang boleh login & siapa admin. ----
+    match /config/whitelist {
+      allow read: if authed();
+      // Bootstrap pertama: hanya super admin default, hanya saat dokumen belum ada.
+      allow create: if (isSuperAdmin() && !exists(/databases/$(database)/documents/config/whitelist))
+        || isAdmin();
+      // Anti-kunci-diri: daftar admin harus tetap memuat super admin default.
+      allow update: if isAdmin()
+        && request.resource.data.admins is list
+        && request.resource.data.emails is list
+        && request.resource.data.admins.hasAny(['dhamashidqiputra2007@mail.ugm.ac.id']);
+      allow delete: if false;
+    }
+
+    // ---- Profil anggota. ----
+    match /users/{uid} {
+      allow read: if isWhitelisted();
+      // User tidak boleh menaikkan perannya sendiri (role dipaksa 'member').
+      allow create, update: if authed() && request.auth.uid == uid
+        && request.resource.data.role == 'member';
+      allow delete: if isAdmin();
+    }
+
+    // ---- Goals: semua anggota membaca, hanya admin menulis. ----
+    match /goals/{goalId} {
+      allow read: if isWhitelisted();
+      allow create, update, delete: if isAdmin();
+    }
+
+    // ---- Konfigurasi pembayaran (QRIS): anggota membaca, admin menulis. ----
+    match /payment/{docId} {
+      allow read: if isWhitelisted();
+      allow write: if isAdmin();
+    }
+
+    // ---- Transaksi. ----
+    match /transactions/{txId} {
+      allow read: if isWhitelisted();
+      allow create: if isWhitelisted()
+        && request.resource.data.userUid == request.auth.uid
+        && request.resource.data.amount is number
+        && request.resource.data.amount > 0
+        && request.resource.data.status == 'waiting_verification'
+        && request.resource.data.createdAt is number;
+      // Hanya admin yang bisa mengubah status / menolak / menghapus.
+      allow update, delete: if isAdmin();
+    }
+
+    // ---- Bukti transfer (base64, tanpa Firebase Storage). ----
+    match /payment_proofs/{proofId} {
+      allow create: if isWhitelisted()
+        && request.resource.data.uploadedBy == request.auth.uid
+        && request.resource.data.sizeBytes is number
+        && request.resource.data.sizeBytes < 900000
+        && request.resource.data.imageBase64 is string;
+      // Pembuat bukti dan admin boleh melihat.
+      allow read: if isWhitelisted()
+        && (resource.data.uploadedBy == request.auth.uid || isAdmin());
+      allow update, delete: if isAdmin();
+    }
+
+    // ---- Audit log: admin membaca, semua anggota mencatat tindakannya sendiri. ----
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isWhitelisted()
+        && request.resource.data.by == request.auth.token.email;
+      allow update, delete: if false;
+    }
+
+    // ---- Semua yang lain: ditolak keras. ----
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
